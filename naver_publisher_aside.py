@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,6 +19,8 @@ from config import BASE_DIR, settings
 
 log = logging.getLogger(__name__)
 STATE_DIR = BASE_DIR / "output" / "aside_jobs"
+# 발행 버튼을 누르기 전에 실패한 시각 — 다음 실행이 그때 생긴 자동저장 글만 골라 버리는 데 쓴다.
+ABANDONED_FILE = STATE_DIR / "abandoned_draft.json"
 
 
 class PublishNeedsReview(RuntimeError):
@@ -98,15 +101,91 @@ class NaverBlogPublisherAside:
             self._js('await fr.getByRole("button", {name:"닫기",exact:true}).click();')
             self._snapshot("help-closed")
         # Do not silently overwrite an existing auto-recovered draft.
+        # 단, 봇 자신이 직전에 실패하며 남긴 자동저장(시각이 맞을 때)만은 버린다 —
+        # 안 그러면 실패 1번이 다음 요청까지 DRAFT_REVIEW_REQUIRED 로 막는다(2026-11-16).
         if '작성 중인 글' in tree or '작성하던 글' in tree:
-            raise RuntimeError("DRAFT_REVIEW_REQUIRED: 기존 임시 글을 먼저 확인하세요")
+            if self._is_own_abandoned_draft(tree):
+                self._js('await bp.getByRole("button", {name: "취소", exact: true}).click();')
+                self._snapshot("own-draft-discarded")
+                log.info("봇이 남긴 임시 자동저장 글을 버림")
+                ABANDONED_FILE.unlink(missing_ok=True)
+            else:
+                raise RuntimeError("DRAFT_REVIEW_REQUIRED: 기존 임시 글을 먼저 확인하세요")
+
+    @staticmethod
+    def _is_own_abandoned_draft(tree):
+        """복구 창의 「N일 오전/오후 H시 M분」이 봇의 마지막 발행 전 실패 시각과 20분 안이면 True."""
+        m = re.search(r"(\d+)일 (오전|오후) (\d+)시 (\d+)분", tree)
+        if not m or not ABANDONED_FILE.exists():
+            return False
+        try:
+            failed_at = datetime.fromtimestamp(json.loads(ABANDONED_FILE.read_text())["at"])
+        except Exception:
+            return False
+        day, ampm, hour, minute = int(m.group(1)), m.group(2), int(m.group(3)) % 12, int(m.group(4))
+        hour += 12 if ampm == "오후" else 0
+        if day != failed_at.day:
+            return False
+        draft_at = failed_at.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        return abs((failed_at - draft_at).total_seconds()) <= 20 * 60
 
     def _focus_tail(self):
         # SmartEditor's hidden input buffer ignores Home/End in Aside. Move
         # through the visible last paragraph using real arrow key events.
+        # 2026-11-16: 문단 가운데를 클릭하면 링크 경계에서 ArrowRight 가 먹혀 캐럿이 끝까지
+        # 못 갔고, 이어지는 Enter 가 링크 문구를 쪼갰다("PAYOUT 바로가 / 기"). 문단 오른쪽
+        # 아래 끝을 직접 클릭해 캐럿을 끝에 두고, 남는 ArrowRight 는 보험으로만 둔다.
         self._js('var tail = fr.locator(".se-component.se-text .se-text-paragraph").last();'
-                 'var tailLength = (await tail.innerText()).length; await tail.click();'
+                 'var box = await tail.boundingBox();'
+                 'await tail.click({position: {x: Math.max(1, box.width - 2), y: Math.max(1, box.height - 2)}});'
+                 'var tailLength = (await tail.innerText()).length;'
                  'for(var i=0;i<=tailLength+1;i++) await bp.keyboard.press("ArrowRight");')
+
+    # 현재(마지막) 문단의 실제 글자. 빈 문단엔 안내문 span.se-placeholder
+    # ("글감과 함께 나의 일상을 기록해보세요!")가 들어 있어 innerText 에 섞이므로 뺀다.
+    _TAIL_TEXT = ('(await fr.locator(".se-component.se-text .se-text-paragraph").last()'
+                  '.evaluate(e => { const c = e.cloneNode(true);'
+                  ' c.querySelectorAll(".se-placeholder").forEach(x => x.remove());'
+                  ' return c.innerText; }))')
+
+    def _tail_text(self):
+        return self._json(self._TAIL_TEXT)
+
+    def _wait_tail(self, expected, timeout_ms=3000):
+        """현재 문단이 expected 와 같아질 때까지(공백 무시) 기다린다. 맞으면 True."""
+        want = json.dumps(normalize(expected))
+        return self._json(
+            '(await (async () => { for (let i = 0; i < ' + str(timeout_ms // 75) + '; i++) {'
+            ' const t = ' + self._TAIL_TEXT + '.replace(/[\\s\\u200b]/g, "");'
+            ' if (t === ' + want + ') return true;'
+            ' await new Promise(r => setTimeout(r, 75)); } return false; })())')
+
+    def _type_committed(self, text):
+        """덩어리(한글·이모지)마다 넣고, 에디터에 실제로 들어간 걸 확인한 뒤 다음으로.
+
+        2026-11-16 실측: 덩어리를 쉬지 않고 연달아 넣으면 SmartEditor 가 직전 입력을
+        확정하기 전에 다음 이모지가 덮어써서 한글 덩어리나 이모지가 사라졌다
+        (같은 줄 6회 중 3회 실패 → EDITOR_VERIFY_FAILED). 확인하며 넣으면 이 경쟁이 없다.
+        안 들어간 덩어리는 한 번 더 넣고, 그래도 다르면 발행 전에 멈춘다.
+        """
+        base = self._tail_text()
+        typed = ""
+        for chunk in split_emoji(text):
+            before = base + typed
+            typed += chunk
+            self._js("await bp.keyboard.insertText(" + json.dumps(chunk) + ");"
+                     'await bp.keyboard.press("ArrowRight");')
+            if self._wait_tail(base + typed):
+                continue
+            current = self._tail_text()
+            if normalize(current) == normalize(before):  # 통째로 안 들어감 → 한 번 더
+                self._js("await bp.keyboard.insertText(" + json.dumps(chunk) + ");"
+                         'await bp.keyboard.press("ArrowRight");')
+                if self._wait_tail(base + typed):
+                    continue
+                current = self._tail_text()
+            raise RuntimeError("EDITOR_INPUT_LOST: 입력 확인 실패, 발행하지 않았습니다 "
+                               "(기대 끝부분 %r / 실제 끝부분 %r)" % ((base + typed)[-30:], current[-30:]))
 
     def _text(self, value, bold=False, align="center"):
         self._focus_tail()
@@ -120,35 +199,85 @@ class NaverBlogPublisherAside:
             if index:
                 self._js('await bp.keyboard.press("Enter");')
             if line:
-                # A mixed BMP/emoji insertText can replace SmartEditor's input
-                # buffer with just the final emoji. Commit each Unicode chunk.
-                for chunk in split_emoji(line):
-                    if chunk:
-                        self._js("await bp.keyboard.insertText(" + json.dumps(chunk) + ");"
-                                 'await bp.keyboard.press("ArrowRight");')
+                # 한글과 이모지를 한 번에 넣으면 에디터가 이모지만 남긴다 → 덩어리별로,
+                # 들어간 걸 확인하며 넣는다(_type_committed).
+                self._type_committed(line)
         if bold:
             self._js('await fr.locator("button[data-name=bold]").click();')
         self._js('await bp.keyboard.press("Enter");')
         self._snapshot("text-added")
 
+    def _last_paras(self, k=2):
+        """마지막 k개 문단의 실제 글자(안내문 제외)와 그 안의 링크 주소."""
+        return self._json(
+            'await fr.locator(".se-component.se-text .se-text-paragraph").evaluateAll(es => es.slice(-'
+            + str(k) + ').map(e => { const c = e.cloneNode(true);'
+            ' c.querySelectorAll(".se-placeholder").forEach(x => x.remove());'
+            ' return {text: c.innerText, hrefs: [...e.querySelectorAll(".se-link")].map(s => s.dataset.href)}; }))')
+
     def _link(self, label, url):
-        self._focus_tail()
+        """링크 한 줄 넣기 + 결과 확인·자가 복구 (2026-11-16).
+
+        사진 10장이 들어간 무거운 화면에선 링크 팝업이 닫히는 동안 포커스가 늦게 돌아와,
+        선택 해제(ArrowRight)가 무시된 채 Enter 가 눌려 문구가 통째로 지워지거나("서비스센터
+        가입 문의" 소실) 중간에서 쪼개졌다("RIDY 바로 가 / 기"). 대기만으론 확실히 못 막으므로
+        Enter 뒤 결과를 직접 보고 고친다.
+        """
+        for attempt in range(2):
+            self._focus_tail()
+            self._link_once(label, url)
+            for _ in range(2):
+                prev, last = self._last_paras(2)
+                if (normalize(prev["text"]) == normalize(label) and url in prev["hrefs"]
+                        and not normalize(last["text"])):
+                    return
+                if normalize(last["text"]) and normalize(prev["text"] + last["text"]) == normalize(label):
+                    # 중간에서 쪼개짐 → 합치고 문구 끝으로 가서 다시 줄바꿈
+                    log.warning("링크 줄 쪼개짐 복구: %r / %r", prev["text"], last["text"])
+                    self._js('await bp.keyboard.press("Backspace");'
+                             'var n = [...new Intl.Segmenter().segment(' + json.dumps(last["text"]) + ')].length;'
+                             'for (var i = 0; i < n; i++) await bp.keyboard.press("ArrowRight");'
+                             'await bp.keyboard.press("Enter");')
+                    continue
+                break
+            prev, last = self._last_paras(2)
+            if not normalize(prev["text"]) and not normalize(last["text"]):
+                # 문구가 통째로 지워짐 → 남은 빈 줄 하나 지우고 처음부터 다시
+                log.warning("링크 문구 소실 복구(%d회차): %r", attempt + 1, label)
+                self._js('await bp.keyboard.press("Backspace");')
+                continue
+            break
+        prev, last = self._last_paras(2)
+        raise RuntimeError("EDITOR_INPUT_LOST: 링크 줄 확인 실패, 발행하지 않았습니다 "
+                           "(%r → %r / %r)" % (label, prev["text"][-20:], last["text"][-20:]))
+
+    def _link_once(self, label, url):
         # SmartEditor 는 insertText 를 조합(IME) 버퍼에 담고, ArrowRight 로 커밋해야
         # 캐럿이 글자 밖으로 나간다(_text 가 청크마다 ArrowRight 하는 이유).
         # 이전 _link 는 커밋 없이 Shift+ArrowLeft 로 역선택해서 선택 범위가 밀렸고
         # (예: "가입 문의" → "입 문의"), 링크 라벨이 잘렸다.
         # → _text 와 동일하게 청크별로 커밋한 뒤 역선택한다.
-        for chunk in split_emoji(label):
-            if chunk:
-                self._js("await bp.keyboard.insertText(" + json.dumps(chunk) + ");"
-                         'await bp.keyboard.press("ArrowRight");')
-        self._js('for(var i=0;i<' + str(len(label)) + ';i++) await bp.keyboard.press("Shift+ArrowLeft");'
+        self._type_committed(label)
+        # Shift+ArrowLeft 는 화면상 글자(그래핌) 단위로 움직인다. "🏍️"(코드포인트 2개)를
+        # len() 으로 세면 한 칸 더 선택되므로 Intl.Segmenter 로 센다.
+        self._js('var n = [...new Intl.Segmenter().segment(' + json.dumps(label) + ')].length;'
+                 'for(var i=0;i<n;i++) await bp.keyboard.press("Shift+ArrowLeft");'
                  'await fr.locator("button[data-name=text-link]").click();')
         self._snapshot("link-menu")
         self._js('await fr.locator("input[placeholder*=URL]").fill(' + json.dumps(url) + ');'
                  'await fr.getByRole("button",{name:"링크 입력",exact:true}).click();')
         self._snapshot("link-added")
-        self._focus_tail()
+        # 링크를 건 직후엔 문구가 선택돼 있다. 팝업이 완전히 닫힌 뒤 ArrowRight 한 번으로
+        # 선택만 풀면 캐럿이 정확히 문구 끝에 놓인다. 2026-11-16 실측(링크 12줄):
+        # 문단 재클릭(_focus_tail) 후 Enter = 7/12 온전, 이 방식 = 12/12.
+        # 팝업이 닫히고 포커스가 에디터 입력 버퍼(iframe)로 돌아온 뒤에 선택을 푼다.
+        self._js('await fr.locator("input[placeholder*=URL]").waitFor({state: "hidden", timeout: 5000})'
+                 '.catch(() => {});'
+                 'for (let i = 0; i < 40; i++) { const tag = await fr.locator("body").evaluate('
+                 '() => document.activeElement && document.activeElement.tagName);'
+                 ' if (tag === "IFRAME") break; await new Promise(r => setTimeout(r, 75)); }'
+                 'await new Promise(r => setTimeout(r, 200));')
+        self._js('await bp.keyboard.press("ArrowRight");')
         self._js('await bp.keyboard.press("Enter");')
 
     def _images(self, paths, expected_total):
@@ -257,8 +386,23 @@ class NaverBlogPublisherAside:
                         else:
                             raise ValueError("Unsupported content type: " + kind)
                     editor = self._json('await fr.locator("article").innerText()')
-                    if any(normalize(s) not in normalize(editor) for s in [title] + text_parts):
-                        raise RuntimeError("EDITOR_VERIFY_FAILED: 본문 누락, 발행하지 않았습니다")
+                    lost = [s for s in [title] + text_parts if normalize(s) not in normalize(editor)]
+                    if lost:
+                        # 어느 부분이 빠졌는지 남긴다 — 예전엔 메시지만 있어서 원인 추적이 안 됐다.
+                        (self.job_dir / "editor-verify-article.txt").write_text(editor)
+                        log.error("EDITOR_VERIFY lost=%r", [s[:80] for s in lost])
+                        raise RuntimeError("EDITOR_VERIFY_FAILED: 본문 누락, 발행하지 않았습니다 "
+                                           + repr(lost[0][:40]))
+                    # 문서 전체를 붙여 비교하면 줄이 쪼개져도("PAYOUT 바로가 / 기") 통과한다.
+                    # 각 줄·링크 문구가 한 문단 안에 온전히 있는지 따로 본다(2026-11-16).
+                    paras = [normalize(p) for p in self._json(
+                        'await fr.locator(".se-component.se-text .se-text-paragraph")'
+                        '.evaluateAll(es => es.map(e => e.innerText))')]
+                    lines = [l for s in text_parts for l in s.split("\n") if normalize(l)]
+                    broken = [l for l in lines if not any(normalize(l) in p for p in paras)]
+                    if broken:
+                        raise RuntimeError("EDITOR_VERIFY_FAILED: 줄이 쪼개짐, 발행하지 않았습니다 "
+                                           + repr(broken[0][:40]))
                     self._js('await fr.getByRole("button",{name:"발행",exact:true}).click();')
                     self._snapshot("publish-options")
                     category = self._json('await fr.getByRole("button",{name:"카테고리 목록 버튼"}).innerText()')
@@ -283,6 +427,8 @@ class NaverBlogPublisherAside:
                 except Exception as exc:
                     self._save(status="needs_review" if self.state.get("commit_started") else "failed",
                                error=str(exc))
+                    if not self.state.get("commit_started"):
+                        ABANDONED_FILE.write_text(json.dumps({"at": time.time(), "job": key}))
                     if self.state.get("commit_started") and not isinstance(exc, PublishNeedsReview):
                         raise PublishNeedsReview("PUBLISH_UNCERTAIN: " + str(exc)) from exc
                     raise
