@@ -116,8 +116,8 @@ class ContentGenerator:
             model_kor=model_kor,
             color=data['color']
         )
-        
-        return title
+        # 지역을 "경기도"처럼 한 단어만 넣으면 district 가 비어 공백이 두 칸 생긴다(2026-11-13).
+        return ' '.join(title.split())
     
     def generate_greeting_intro(self, data: dict) -> str:
         """Generate varied greeting + intro with Korean/English mix"""
@@ -169,18 +169,74 @@ class ContentGenerator:
             f"출고 지역 : {region}"
         ]
 
+    def _call_cli(self, name: str, cmd: list, attempts: int = 3) -> str:
+        """OAuth 기반 CLI 로 텍스트 생성. 최종 실패 시 빈 문자열.
+
+        일시 실패(네트워크 등)는 몇 초 간격으로 재시도한다.
+        단 인증 실패는 재시도해도 안 풀리므로 즉시 중단한다.
+        실제 원인(2026-10-28 확정): 봇이 crontab @reboot 로 떠서 로그인 세션 밖 →
+        macOS 키체인에 저장된 agy 로그인 토큰을 못 읽음 → agy 가 대화형 로그인을
+        기다리다 60초 타임아웃. (10/21 "자동업데이트 탓" 진단은 틀렸음.)
+        해결은 봇을 LaunchAgent(com.ridy.naver-blog-bot)로 띄우는 것.
+        """
+        import os
+        import subprocess
+        import time
+        last = ""
+        for attempt in range(1, attempts + 1):
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True, text=True, timeout=90,
+                    stdin=subprocess.DEVNULL, cwd="/tmp",
+                    env={**os.environ, "GEMINI_CLI_TRUST_WORKSPACE": "true"},  # gemini 0.46+ headless 필수
+                )
+                out = (result.stdout or "").strip()
+                if result.returncode == 0 and out:
+                    return out
+                last = f"rc={result.returncode} {((result.stderr or '')[-200:])}"
+                logger.warning(f"{name} CLI 시도 {attempt}/{attempts} 실패: {last}")
+                err = ((result.stderr or '') + (result.stdout or '')).lower()
+                if any(k in err for k in ("authentication", "not logged", "revoked", "/login")):
+                    logger.error(f"{name} CLI 인증 실패 — 재시도 생략")
+                    break
+            except Exception as e:
+                last = str(e)
+                logger.warning(f"{name} CLI 시도 {attempt}/{attempts} 예외: {e}")
+            if attempt < attempts:
+                time.sleep(4)
+        logger.error(f"{name} CLI 최종 실패({attempts}회): {last}")
+        return ""
+
+    def _call_gemini(self, prompt: str) -> str:
+        """LLM 텍스트 생성: Gemini(agy) 우선 → Claude 폴백 (Luke 결정 2026-07-31).
+
+        전역 인증 원칙(~/.claude/CLAUDE.md): API 키 기반 과금 금지, CLI+OAuth만.
+        이력: Anthropic API 크레딧 소진 → Gemini CLI 전환 → 2026-07 Google이
+        구 gemini-cli 개인 티어 차단(IneligibleTierError) → 공식 후속인
+        Antigravity CLI(agy)로 통합. 글 품질이 좋은 Gemini 를 1순위로,
+        Claude Code CLI(haiku)를 폴백으로 유지.
+        """
+        out = self._call_cli("Antigravity(Gemini)", [
+            "/Users/llnpbot/.local/bin/agy", "--model", settings.content_cli_model, "-p", prompt,
+        ])
+        if out:
+            return out
+        # 폴백: claude haiku. 단 현재 claude CLI 는 401 revoked, 구 gemini-cli 는
+        # IneligibleTier 로 둘 다 사망 상태라 agy 가 사실상 유일 provider.
+        # (claude 재활성화는 Luke 가 `claude` → /login). 죽은 폴백에 재시도 낭비 안 하도록 1회만.
+        return self._call_cli("Claude", [
+            "/opt/homebrew/bin/claude", "--model", "haiku", "-p", prompt,
+        ], attempts=1)
+
     def generate_intro_with_special_message(self, data: dict, base_intro: str) -> str:
         """
-        Expand special message using Anthropic (Claude 3 Haiku)
+        Expand special message using Gemini CLI (OAuth, API 키 과금 제거)
         """
         special_msg = data.get('special_message', '')
         if not special_msg:
             return base_intro
-            
-        if not self.client:
-            logger.warning("Anthropic client not initialized, using raw message")
-            return f"{base_intro}\n\n{special_msg}"
-            
+
         prompt = f"""당신은 친근하고 전문적인 오토바이 리스 회사 'RIDY'의 블로거입니다.
 다음 키워드나 문장을 바탕으로, 블로그 도입부에 들어갈 자연스럽고 감성적인 인사말 1~2문장을 작성해주세요.
 
@@ -200,28 +256,20 @@ class ContentGenerator:
 
 작성된 문장만 출력하세요:"""
 
-        try:
-            message = self.client.messages.create(
-                model=self.model,
-                max_tokens=300,
-                temperature=0.7,
-                messages=[
-                    {"role": "user", "content": prompt}
-                ]
-            )
-            
-            expanded_msg = message.content[0].text.strip()
-            # 따옴표 제거
-            expanded_msg = expanded_msg.replace('"', '').replace("'", "")
-            
-            logger.info(f"Claude expanded: {special_msg} -> {expanded_msg}")
-            
-            # 기존 인트로에 추가
+        expanded_msg = self._call_gemini(prompt)
+        if expanded_msg:
+            # 따옴표 제거 + 혹시 여러 줄이면 첫 비어있지 않은 줄만
+            expanded_msg = expanded_msg.replace('"', '').replace("'", "").strip()
+            logger.info(f"Gemini expanded: {special_msg} -> {expanded_msg}")
             return f"{base_intro}\n\n{expanded_msg}"
-            
-        except Exception as e:
-            logger.error(f"Anthropic generation failed: {e}")
-            return f"{base_intro}\n\n{special_msg}"
+        # 예전에는 여기서 입력 문구를 그대로 넣고 발행했다 → "AI 작문 안 됨(주제만 들어감)" 글이
+        # 실제 블로그에 올라갔음(Hana 10/21·10/28). 이제는 발행을 멈추고 슬랙 스레드로 알린다
+        # (bot.py 의 예외 처리부가 progress.error 로 Luke 멘션).
+        logger.error("AI 작문 실패 — 발행 중단")
+        raise RuntimeError(
+            "AI 작문(Gemini) 실행에 실패해서 발행을 멈췄습니다. 주제만 든 글은 올리지 않았습니다.\n"
+            "AI 로그인/인증 문제일 가능성이 큽니다. 루크 확인 후 같은 내용으로 다시 요청해 주세요."
+        )
 
     def enhance_with_llm(self, base_text: str, context: dict) -> str:
         """Deprecated"""

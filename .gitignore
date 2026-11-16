@@ -33,3 +33,10 @@ chrome_data/
 debug_*.html
 debug_*.json
 test_*.py
+
+# Keep maintained regression tests; legacy ad-hoc test scripts stay ignored.
+!tests/test_*.py
+
+# 시크릿 포함 가능 — 절대 커밋 금지 (2026-11-16: zip 안에 .env·쿠키·.pem 확인)
+*.pem
+*.zip

@@ -11,7 +11,7 @@ from config import settings
 from watermark import batch_watermark
 from content_generator import content_gen
 from templates.blog_template import build_blog_html
-from naver_publisher_selenium import NaverBlogPublisherSelenium as NaverBlogPublisher
+from naver_publisher_aside import NaverBlogPublisherAside as NaverBlogPublisher, PublishNeedsReview
 from progress_tracker import ProgressTracker
 from logger import PublishLogger
 from image_optimizer import ImageOptimizer
@@ -311,7 +311,7 @@ def process_publish(client, event, data: dict, user_id: str, files: list):
         pub_logger.log_step('content', 'success', {'title': title})
         
         # Publish to Naver (자가 복구 + 재시도 로직)
-        max_publish_retries = 2
+        max_publish_retries = 0  # Aside records commit uncertainty; never blindly republish.
         retry_delay_seconds = 300  # 5분
 
         # 에러 코드별 사용자 친화적 메시지 매핑
@@ -386,7 +386,8 @@ def process_publish(client, event, data: dict, user_id: str, files: list):
                     images=final_images,
                     footer_images=footer_images,
                     data=structured_elements,
-                    tags=seo_tags
+                    tags=seo_tags,
+                    job_key=f"{channel}:{event['ts']}"
                 )
 
                 # Check if draft saved (semi-auto mode)
@@ -442,6 +443,14 @@ def process_publish(client, event, data: dict, user_id: str, files: list):
             except Exception as pub_error:
                 logger.error(f"Publishing failed (attempt {publish_attempt+1}): {pub_error}", exc_info=True)
 
+                if isinstance(pub_error, PublishNeedsReview):
+                    pub_logger.log_error('publish', pub_error)
+                    log_path = pub_logger.finish(False)
+                    progress.error(
+                        f"발행 결과 확인이 필요합니다. 중복 방지를 위해 자동 재발행을 중지했습니다.\n{pub_error}",
+                        str(log_path))
+                    break
+
                 error_code = _parse_error_code(pub_error)
                 error_detail = _build_error_slack_msg(pub_error, error_code)
 
@@ -459,14 +468,8 @@ def process_publish(client, event, data: dict, user_id: str, files: list):
                         f"**문제:** 자동 로그인 실패 (세션 만료)\n"
                         f"**에러 코드:** LOGIN_EXPIRED\n\n"
                         f"**수동 조치 필요:**\n"
-                        f"1. 터미널에서 실행:\n"
-                        f"```\n"
-                        f"cd ~/Ridy/naver_blog_automation\n"
-                        f"source venv/bin/activate\n"
-                        f"python manual_login.py\n"
-                        f"```\n"
-                        f"2. 크롬 창에서 네이버 로그인\n"
-                        f"3. 완료 후 다시 `/출고발행` 시도\n\n"
+                        f"1. Aside 브라우저에서 ridyservice 계정으로 로그인\n"
+                        f"2. 완료 후 다시 `/출고발행` 시도\n\n"
                         f"이 오류는 자동 재시도가 불가합니다."
                     )
                     progress.error(error_msg, str(log_path))
@@ -504,13 +507,12 @@ def process_publish(client, event, data: dict, user_id: str, files: list):
                         f"**에러 코드:** `{error_code}`\n"
                         f"{error_detail}\n\n"
                         f"**시도 내역:**\n"
-                        f"- 발행 단계 내부 자동 복구: 2회 시도\n"
-                        f"- 새 세션 재시도: {max_publish_retries}회 시도 (각 {retry_delay_seconds // 60}분 간격)\n"
-                        f"- 결과: 모두 실패\n\n"
+                        f"- Aside 발행 시도: 1회\n"
+                        f"- 중복 방지를 위해 자동 전체 재시도하지 않음\n\n"
                         f"**수동 조치 필요:**\n"
                         f"1. 네이버 블로그 에디터에서 임시저장 글 확인\n"
                         f"2. 수동으로 발행하거나 `/출고발행`으로 재시도\n\n"
-                        f"네이버 서버 장애가 지속되고 있을 수 있습니다."
+                        f"실패 단계와 Aside 작업 기록을 확인해주세요."
                     )
                     progress.error(error_msg, str(log_path))
         
@@ -607,6 +609,7 @@ pending_publishes = {}
 def main():
     """Start bot"""
     logger.info("🤖 Naver Blog Automation Bot starting...")
+    logger.info("Publisher: Aside MCP, profile=%s", settings.aside_profile)
     logger.info(f"Listening on channel: {settings.slack_channel_id}")
     
     # Start socket mode handler

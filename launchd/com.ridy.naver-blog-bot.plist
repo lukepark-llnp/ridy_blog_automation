@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 네이버 블로그 출고 봇(prod). 2026-10-28 crontab @reboot → LaunchAgent 이전.
+     로그인 세션 안에서 돌아야 키체인의 agy 로그인 토큰을 읽어 AI 작문이 된다.
+     설치: launchd/install_launchagent.sh -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ridy.naver-blog-bot</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/llnpbot/Ridy/naver_blog_automation/run_forever.sh</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/llnpbot/Ridy/naver_blog_automation</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/llnpbot</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>RIDY_BOT_LAUNCHD</key>
+        <string>1</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>/Users/llnpbot/Ridy/naver_blog_automation/monitor.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/llnpbot/Ridy/naver_blog_automation/monitor.log</string>
+</dict>
+</plist>

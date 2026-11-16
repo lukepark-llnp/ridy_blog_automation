@@ -16,13 +16,14 @@ class Settings(BaseSettings):
 
     # Naver
     naver_id: str = "ridyservice"
-    naver_pw: str
+    naver_pw: str = ""  # Legacy helper only; Aside publishing uses its signed-in profile.
     naver_blog_url: str = "https://blog.naver.com/ridyservice"
     naver_blog_category: str = "출고 현황"  # Blog category for auto-posts
 
     # Anthropic
     anthropic_api_key: str
     anthropic_model: str = "claude-haiku-4-5-20251001"
+    content_cli_model: str = "gemini-3.8-flash-high"
 
     # Ollama (Backup)
     ollama_host: str = "http://192.168.75.44:11434"
@@ -32,6 +33,10 @@ class Settings(BaseSettings):
     chrome_profile_path: str = str(BASE_DIR / "chrome_data")
     cookie_json_path: str = str(BASE_DIR / "naver_cookies.json")
     output_dir: str = "./output"
+    aside_executable: str = str(Path.home() / ".local/bin/aside")
+    aside_host: str = "local"
+    aside_profile: str = "97e210bc-8f8e-4ef1-9e28-5dca05f5a321"
+    naver_category_no: str = "28"
     
     # Footer URLs
     kakao_link_1: str = "https://pf.kakao.com/_xgxoxexen/chat"

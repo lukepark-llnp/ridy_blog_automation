@@ -797,56 +797,79 @@ class NaverBlogPublisherSelenium:
             pass
         return False
 
+    def _ensure_file_input_hook(self):
+        """네이버 SE가 detached 로 생성하는 file input 을 가로채는 후킹 (1회 설치).
+
+        2026 변경: 네이버는 사진 버튼 클릭 시 input[type=file] 을 만들어 .click()(→OS Finder)만
+        호출하고 DOM 에 append 하지 않음(detached) → 봇의 `//input[@type=file]` 탐색이 실패
+        ('File input not found'). HTMLInputElement.prototype.click 을 후킹해 그 input 을 캡처하고
+        body 에 유지(+화면 밖 숨김), OS Finder 는 차단하고 send_keys 로 백그라운드 주입.
+        (디버그 검증: 후킹 후 사진버튼 클릭 → input 즉시 캡처 → send_keys → se-image 삽입 확인)
+        """
+        self.driver.execute_script("""
+            if (!window.__fileHookInstalled) {
+                window.__fileHookInstalled = true;
+                window.__capturedFileInputs = [];
+                var oc = HTMLInputElement.prototype.click;
+                HTMLInputElement.prototype.click = function() {
+                    if (this.type === 'file') {
+                        try { this.style.position='fixed'; this.style.left='-9999px'; this.style.top='0'; this.style.opacity='0'; } catch(e){}
+                        if (!document.body.contains(this)) { try { document.body.appendChild(this); } catch(e){} }
+                        window.__capturedFileInputs.push(this);
+                        return;  // OS Finder 차단 — send_keys 로 대체
+                    }
+                    return oc.apply(this, arguments);
+                };
+            }
+        """)
+
     def _find_file_input(self):
-        """파일 input 요소 탐색 (여러 전략)"""
-        # 전략 1: 직접 탐색
+        """파일 input 탐색. 후킹으로 네이버 detached input 캡처 (2026 SE 대응) + 구버전 폴백."""
+        # 후킹 보장 + 이전에 캡처돼 body 에 남은(이미 소비된) input 제거 + 큐 초기화.
+        # ⚠️ 이전 그룹 input 을 재사용하면(전략1 같은 //input 직접탐색) send_keys 가 무효가 되어
+        #    2번째 이후 이미지 그룹이 통째로 누락됨 (2026-06-30 사고). 그래서 직접탐색 폴백을 제거하고
+        #    매번 사진 버튼을 새로 클릭해 '새' detached input 을 캡처한다.
         try:
-            inputs = self.driver.find_elements(By.XPATH, "//input[@type='file']")
-            if inputs:
-                return inputs[0]
-        except:
-            pass
-
-        # 전략 2: 사진 버튼 클릭 후 탐색
-        try:
-            selectors = [
-                ".se-image-toolbar-button",
-                "button.se-image-toolbar-button",
-                "[data-name='image']",
-                "button[data-name='image']",
-            ]
-            for sel in selectors:
-                btns = self.driver.find_elements(By.CSS_SELECTOR, sel)
-                if btns and btns[0].is_displayed():
-                    self.driver.execute_script("arguments[0].click();", btns[0])
-                    time.sleep(1.5)
-                    inputs = self.driver.find_elements(By.XPATH, "//input[@type='file']")
-                    if inputs:
-                        return inputs[0]
-        except:
-            pass
-
-        # 전략 3: JS로 file input 생성 시도
-        try:
-            file_input = self.driver.execute_script("""
-                var existing = document.querySelector('input[type="file"]');
-                if (existing) return existing;
-                // 이미지 버튼을 JS로 찾아 클릭
-                var toolbar = document.querySelector('.se-toolbar');
-                if (toolbar) {
-                    var imgBtn = toolbar.querySelector('[data-name="image"], .se-image-toolbar-button');
-                    if (imgBtn) { imgBtn.click(); }
-                }
-                return null;
+            self._ensure_file_input_hook()
+            self.driver.execute_script("""
+                (window.__capturedFileInputs||[]).forEach(function(el){ try{el.remove();}catch(e){} });
+                window.__capturedFileInputs = [];
             """)
-            if file_input:
-                return file_input
-            time.sleep(1.5)
-            inputs = self.driver.find_elements(By.XPATH, "//input[@type='file']")
-            if inputs:
-                return inputs[0]
-        except:
-            pass
+        except Exception as e:
+            logger.warning(f"  file input hook 설치 경고: {e}")
+
+        # 사진 버튼 클릭 → 후킹이 '새' detached input 캡처 → WebElement 로 반환
+        selectors = [
+            ".se-image-toolbar-button",
+            "button.se-image-toolbar-button",
+            "[data-name='image']",
+            "button[data-name='image']",
+        ]
+        for sel in selectors:
+            try:
+                btns = self.driver.find_elements(By.CSS_SELECTOR, sel)
+            except:
+                continue
+            if btns and btns[0].is_displayed():
+                try:
+                    self.driver.execute_script("arguments[0].click();", btns[0])
+                except Exception:
+                    continue
+                # 캡처 폴링 (최대 ~5초)
+                for _ in range(20):
+                    try:
+                        cap = self.driver.execute_script("return (window.__capturedFileInputs||[]).length;")
+                    except Exception:
+                        cap = 0
+                    if cap:
+                        try:
+                            el_id = self.driver.execute_script(
+                                "var a=window.__capturedFileInputs; var el=a[a.length-1];"
+                                "el.id='__captured_file_input_'+Date.now(); return el.id;")
+                            return self.driver.find_element(By.ID, el_id)
+                        except Exception:
+                            break
+                    time.sleep(0.25)
 
         return None
 
@@ -872,7 +895,13 @@ class NaverBlogPublisherSelenium:
                     logger.info(f"  📤 Sending {len(images)} images...{f' (retry {attempt+1})' if attempt > 0 else ''}")
                     file_input.send_keys("\n".join(abs_paths))
 
-                    # 업로드 대기
+                    # ⭐ 여러 장 → '사진 첨부 방식'(레이아웃) 팝업 즉시 처리.
+                    # 이 팝업은 send_keys 직후 잠깐 떴다 사라지므로 wait_time sleep '전에' 처리해야 함.
+                    # (sleep 후 처리하면 '팝업 미표시'로 놓쳐 이미지가 본문에 안 들어감 — 2026-06-30 사고)
+                    if as_group and len(images) > 1:
+                        self._handle_collage_popup()
+
+                    # 업로드 완료 대기
                     wait_time = 5 + len(images) * 1.5
                     time.sleep(wait_time)
 
@@ -881,10 +910,6 @@ class NaverBlogPublisherSelenium:
                         logger.warning(f"  ⚠️ Upload error detected after send (attempt {attempt+1}/{max_retries})")
                         time.sleep(3)
                         continue  # 재시도
-
-                    # 콜라주(그룹) 처리
-                    if as_group and len(images) > 1:
-                        self._handle_collage_popup()
 
                     # 커서를 맨 끝으로 이동
                     time.sleep(1)
@@ -925,61 +950,36 @@ class NaverBlogPublisherSelenium:
         self._dismiss_error_popup()  # 마지막으로 팝업 정리
 
     def _handle_collage_popup(self):
-        """콜라주(이미지 그룹) 버튼 클릭 처리"""
-        logger.info("  👀 Checking for 'Collage' options...")
-        time.sleep(1)
-        
-        try:
-            # '콜라주' 텍스트가 포함된 버튼/라벨 찾기
-            # 1. 팝업/툴바에서 찾기
-            collage_btns = self.driver.find_elements(By.XPATH, "//*[contains(text(), '콜라주')]")
-            
-            clicked = False
-            for btn in collage_btns:
-                if btn.is_displayed():
-                    # 상위 요소가 버튼일 수 있음
-                    parent = btn.find_element(By.XPATH, "./..")
-                    try:
-                        btn.click()
-                        logger.info("    👉 Clicked 'Collage' button (direct)!")
-                        clicked = True
-                        break
-                    except:
-                        try:
-                            parent.click()
-                            logger.info("    👉 Clicked 'Collage' button (parent)!")
-                            clicked = True
-                            break
-                        except:
-                            pass
-            
-            if not clicked:
-                logger.info("  ⚠️ 'Collage' button not found directly. Trying to reveal toolbar...")
-                # 이미지가 선택되지 않아서 툴바가 안 떴을 수 있음 -> 첫 번째 이미지 클릭
+        """여러 장 업로드 시 뜨는 '사진 첨부 방식'(레이아웃) 팝업 처리.
+
+        2026 변경: 여러 장(2장+)을 send_keys 하면 네이버가 '개별사진/콜라주/슬라이드'
+        레이아웃 선택 팝업을 띄움. 옵션은 label.se-image-type-label. **이 팝업을 안 닫으면
+        이미지가 본문에 삽입되지 않음** (빈 자리만 남아 '이미지 없음 + 순서 이상'으로 보임).
+        정상 글이 콜라주(se-imageGroup)이고 봇 structure도 4장 그룹 → '콜라주' 우선 선택.
+        (디버그 검증: 옵션 라벨 클릭 시 pstatic 이미지가 본문에 실제 삽입됨)
+        """
+        # 팝업은 이미지 서버 업로드 후 표시되므로 시간차 → 폴링 (최대 ~7초)
+        for _ in range(28):
+            try:
+                labels = self.driver.find_elements(By.CSS_SELECTOR, "label.se-image-type-label")
+            except Exception:
+                labels = []
+            visible = [l for l in labels if l.is_displayed()]
+            if visible:
+                # '콜라주' 우선(원래 레이아웃), 없으면 첫 옵션(개별사진)
+                target = next((l for l in visible if '콜라주' in (l.text or '')), None) or visible[0]
+                label_text = (target.text or '').strip()
                 try:
-                    imgs = self.driver.find_elements(By.CSS_SELECTOR, ".se-component-content img")
-                    if imgs:
-                        imgs[0].click()
-                        time.sleep(1)
-                        
-                        # 다시 찾기
-                        collage_btns = self.driver.find_elements(By.XPATH, "//*[contains(text(), '콜라주')]")
-                        for btn in collage_btns:
-                            if btn.is_displayed():
-                                btn.click()
-                                logger.info("    👉 Clicked 'Collage' button after selecting image!")
-                                clicked = True
-                                break
-                except:
-                    pass
-            
-            if clicked:
-                time.sleep(2) # 적용 대기
-            else:
-                logger.warning("  ⚠️ Failed to click 'Collage' (button not found)")
-                
-        except Exception as e:
-            logger.warning(f"  ⚠️ Error handling collage: {e}")
+                    self.driver.execute_script("arguments[0].click();", target)
+                    logger.info(f"    👉 '사진 첨부 방식' 선택: '{label_text}'")
+                    time.sleep(2)  # 본문 삽입 적용 대기
+                    return True
+                except Exception as e:
+                    logger.warning(f"    레이아웃 옵션 클릭 실패: {e}")
+                    return False
+            time.sleep(0.25)
+        logger.info("  (사진 첨부 방식 팝업 미표시 — 1장이거나 이미 닫힘)")
+        return False
 
     
     def _insert_content_elements_v2(self, elements: list[dict]):
